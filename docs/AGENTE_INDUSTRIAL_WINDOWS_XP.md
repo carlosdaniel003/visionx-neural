@@ -1401,7 +1401,7 @@ cada descompressao. Registra tamanho, limite receptor 16 MiB, medias,
 mediana e amostras. Decode medido no XP nao representa decode ODIN.
 
 ```cmd
-python xp_benchmark_zlib.py > benchmark_zlib.json
+python xp_benchmark_zlib.py --offline > benchmark_zlib.json
 ```
 
 Enviar JSON para analise. Nao escolher nivel automaticamente.
@@ -1419,3 +1419,41 @@ python -m unittest discover -s tests -p test_xp_side_timing.py
 ```
 
 Validacao real pendente; nao ha ganho medido no XP para niveis 1/3.
+
+
+## 26/11/2026 — Benchmark limitado com AOI em operacao
+
+Operador informou que nao pode parar a AOI. Nenhuma mudanca adicional
+no agente. O script exige escolha explicita --offline (AOI isolada) ou
+--live (somente com permissao e supervisao local). Live verifica
+SetPriorityClass/GetPriorityClass IDLE_PRIORITY_CLASS no proprio processo
+antes de qualquer medicao; aborta se falhar. Nao muda prioridade da AOI
+ou agente, nao usa rede, nao envia teclas nem modifica arquivo original.
+Faz duas leituras limitadas do BMP, com intervalo 250 ms, verifica
+metadados, tamanho declarado, assinatura, offset e igualdade integral;
+maximo 3 tentativas com pausas de 3 s. Retem snapshot imutavel em RAM,
+limite 8 MiB; preferir caminho de BMP estatico existente se disponivel.
+Essa verificacao nao garante atomicidade em todos os cenarios; uma
+leitura compartilhada breve pode conflitar com gravacao exclusiva.
+
+Live limita a um BMP e 3 repeticoes de cada nivel (9 compressoes e
+9 descompressoes), sem aquecimento, alterna ordem e dorme 3 s entre
+amostras. Mede somente a operacao, nao o descanso. JSON v2 inclui modo,
+prioridade, hash do BMP e amostras. Nao interpretar medidas com IDLE
+como capacidade exclusiva da CPU: escalonamento AOI pode aumentar os
+tempos. Prioridade IDLE nao limita I/O, RAM, largura de banda nem garante
+impacto zero. Se nao houver autorizacao local ou nao puder supervisionar,
+nao executar na AOI; usar BMP estatico no PC moderno para avaliar tamanhos
+e roundtrip, sem extrapolar latencia XP. Se houver qualquer lentidao,
+interromper imediatamente via Ctrl+C; relatorio parcial nao e valido.
+
+Copiar somente novo xp_benchmark_zlib.py para XP, abrir CMD separado
+(nao encerrar agente). Com autorizacao local e supervisao:
+
+```cmd
+python xp_benchmark_zlib.py --live > benchmark_zlib.json
+```
+
+Nao executar o comando antigo sem --live/--offline. Manter nivel 6 e
+SIDE atuais. Testes automatizados locais pendentes e validacao real
+pendente. Nenhum ganho de compressao na linha foi comprovado.

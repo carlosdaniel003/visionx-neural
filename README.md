@@ -1,8 +1,10 @@
 ## 26/11/2026 — Benchmark ZLIB e relogio legado
 
 Script independente `xp_benchmark_zlib.py` compara niveis 1/3/6 no BMP
-real offline, com verificacao integral sem perdas e GetTickCount versus
-perf_counter. Agente preserva nivel 6 por padrao, permite opt-in
+real, com verificacao integral sem perdas e GetTickCount versus
+perf_counter. Escolha explicita --offline ou --live. Live exige IDLE
+confirmado, um snapshot BMP em RAM, 3 repeticoes por nivel, sem
+aquecimento e 3 s de descanso por amostra; nao garante impacto zero. Agente preserva nivel 6 por padrao, permite opt-in
 supervisionado por VISIONX_XP_ZLIB_LEVEL e registra segundo relogio em
 XP_TIMING v2. Nenhuma espera SIDE foi reduzida. Procedimento em
 [documentacao do agente](docs/AGENTE_INDUSTRIAL_WINDOWS_XP.md).

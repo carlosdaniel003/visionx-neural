@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Benchmark OFFLINE, Python 3.4/Windows XP. Sem rede, agente ou teclas."""
+"""Benchmark ZLIB Python 3.4/XP. Modo live limitado, sem rede ou teclas."""
 import argparse
 import ctypes
 import json
 import os
 import statistics
+import struct
+import hashlib
 import tempfile
 import time
 import zlib
@@ -12,6 +14,60 @@ import zlib
 LEVELS = (1, 3, 6)
 MAX_BMP_BYTES = 80 * 1024 * 1024
 MAX_WIRE_BYTES = 16 * 1024 * 1024
+LIVE_MAX_BMP_BYTES = 8 * 1024 * 1024
+LIVE_REPEATS = 3
+LIVE_GAP_SECONDS = 3.0
+IDLE_PRIORITY_CLASS = 0x40
+
+
+def enable_idle_priority():
+    """Falha fechada: nao iniciar carga live se prioridade nao for confirmada."""
+    if os.name != "nt":
+        raise RuntimeError("Modo live exige Windows e prioridade IDLE confirmada.")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.SetPriorityClass.restype = ctypes.c_int
+    kernel.GetPriorityClass.argtypes = [ctypes.c_void_p]
+    kernel.GetPriorityClass.restype = ctypes.c_uint32
+    process = kernel.GetCurrentProcess()
+    if not kernel.SetPriorityClass(process, IDLE_PRIORITY_CLASS):
+        raise RuntimeError("SetPriorityClass(IDLE) falhou: {0}".format(ctypes.get_last_error()))
+    if kernel.GetPriorityClass(process) != IDLE_PRIORITY_CLASS:
+        raise RuntimeError("Prioridade IDLE nao confirmada.")
+    return "IDLE_PRIORITY_CLASS"
+
+
+def load_live_snapshot(path):
+    """Duas leituras limitadas, sem lock exclusivo ou alterar o BMP original.
+
+    Copia privada em RAM. A igualdade e o cabecalho reduzem risco de
+    leitura durante reescrita; nao identificam a peca fisica.
+    """
+    for attempt in range(3):
+        try:
+            before = os.stat(path)
+            if not 54 <= before.st_size <= LIVE_MAX_BMP_BYTES:
+                raise ValueError("BMP live fora do limite de 8 MiB.")
+            with open(path, "rb") as handle:
+                first = handle.read(LIVE_MAX_BMP_BYTES + 1)
+            time.sleep(.25)
+            with open(path, "rb") as handle:
+                second = handle.read(LIVE_MAX_BMP_BYTES + 1)
+            after = os.stat(path)
+            if (before.st_size == after.st_size == len(first) == len(second)
+                    and before.st_mtime == after.st_mtime
+                    and first == second and len(second) >= 54
+                    and second[:2] == b"BM"
+                    and struct.unpack_from("<I", second, 2)[0] == len(second)
+                    and 14 <= struct.unpack_from("<I", second, 10)[0] < len(second)):
+                return second
+        except (OSError, ValueError):
+            pass
+        if attempt < 2:
+            time.sleep(LIVE_GAP_SECONDS)
+    raise RuntimeError("Nao foi possivel obter BMP estavel; teste abortado sem compressao.")
 
 
 def make_tick_clock():
@@ -60,11 +116,12 @@ def load_bmp(path):
     return raw
 
 
-def benchmark(raw, repeats, tick):
+def benchmark(raw, repeats, tick, gap_seconds=0., warmup=True):
     samples = {level: [] for level in LEVELS}
-    for level in LEVELS:
-        if zlib.decompress(zlib.compress(raw, level)) != raw:
-            raise ValueError("Roundtrip divergente no aquecimento.")
+    if warmup:
+        for level in LEVELS:
+            if zlib.decompress(zlib.compress(raw, level)) != raw:
+                raise ValueError("Roundtrip divergente no aquecimento.")
     for iteration in range(repeats):
         offset = iteration % len(LEVELS)
         order = LEVELS[offset:] + LEVELS[:offset]
@@ -77,6 +134,9 @@ def benchmark(raw, repeats, tick):
             measured["decode_tick_ms"] = decode["tick_ms"]
             measured["decode_perf_ms"] = decode["perf_ms"]
             samples[level].append(measured)
+            # Dormir fora da janela medida e sem repetir aquecimento live.
+            if gap_seconds:
+                time.sleep(gap_seconds)
     results = []
     for level in LEVELS:
         rows = samples[level]
@@ -98,18 +158,34 @@ def benchmark(raw, repeats, tick):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bmp", nargs="*", help="BMPs reais; padrao: TEMP/aoi_trigger.bmp")
-    parser.add_argument("--repeats", type=int, default=12)
+    parser.add_argument("--repeats", type=int)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--live", action="store_true", help="IDLE, 9 amostras, 3s entre compressões")
+    mode.add_argument("--offline", action="store_true", help="somente AOI isolada e agente parado")
     args = parser.parse_args()
-    if not 3 <= args.repeats <= 60:
-        parser.error("repeats deve estar entre 3 e 60")
     paths = args.bmp or [os.path.join(tempfile.gettempdir(), "aoi_trigger.bmp")]
+    if args.live:
+        if len(paths) != 1 or args.repeats not in (None, LIVE_REPEATS):
+            parser.error("live permite somente um BMP e 3 repeticoes por nivel")
+        repeats = LIVE_REPEATS
+        priority = enable_idle_priority()
+        gap = LIVE_GAP_SECONDS
+    else:
+        repeats = 12 if args.repeats is None else args.repeats
+        if not 3 <= repeats <= 60:
+            parser.error("repeats deve estar entre 3 e 60")
+        priority = "unchanged"
+        gap = 0.
     clock_name, tick = make_tick_clock()
-    report = {"schema": "visionx.xp_zlib_benchmark.v1", "tick_clock": clock_name,
+    report = {"schema": "visionx.xp_zlib_benchmark.v2", "tick_clock": clock_name,
+              "mode": "live" if args.live else "offline",
+              "priority": priority, "gap_seconds": gap, "warmup": not args.live,
               "zlib_version": zlib.ZLIB_VERSION, "clock_check": clock_check(tick), "images": []}
     for path in paths:
-        raw = load_bmp(path)
+        raw = load_live_snapshot(path) if args.live else load_bmp(path)
         report["images"].append({"file": os.path.basename(path), "bmp_bytes": len(raw),
-                                 "levels": benchmark(raw, args.repeats, tick)})
+                                 "bmp_sha256": hashlib.sha256(raw).hexdigest(),
+                                 "levels": benchmark(raw, repeats, tick, gap, not args.live)})
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
