@@ -62,6 +62,21 @@ SIDE_SYNC_ACK = b"ACK_SIDE_KEYUP"
 XP_TIMING_ENABLED = os.environ.get("VISIONX_XP_TIMING") == "1"
 _last_capture_timing = None
 _side_timing_count = 0
+# GetTickCount existe no XP; DWORD faz rollover a cada ~49,7 dias.
+_get_tick_count = ctypes.WinDLL("kernel32").GetTickCount
+_get_tick_count.argtypes = []
+_get_tick_count.restype = wintypes.DWORD
+
+
+def tick_elapsed_ms(start, end):
+    return (int(end) - int(start)) & 0xffffffff
+
+
+def compression_level(value):
+    return int(value) if value in ("1", "3", "6") else 6
+
+
+XP_ZLIB_LEVEL = compression_level(os.environ.get("VISIONX_XP_ZLIB_LEVEL"))
 
 
 def timing_ms(start, end):
@@ -183,9 +198,13 @@ def capturar_recorte(timing=None):
         if timing is not None:
             read_done = time.perf_counter()
             timing["cleanup_and_bmp_read_ms"] = timing_ms(saved, read_done)
-        compressed = zlib.compress(raw)
+        if timing is not None:
+            compress_tick_start = _get_tick_count()
+        compressed = zlib.compress(raw, XP_ZLIB_LEVEL)
         if timing is not None:
             timing["compress_ms"] = timing_ms(read_done, time.perf_counter())
+            timing["compress_tick_ms"] = tick_elapsed_ms(compress_tick_start, _get_tick_count())
+            timing["compression_level"] = XP_ZLIB_LEVEL
             timing["bmp_bytes"] = len(raw)
             timing["compressed_bytes"] = len(compressed)
         return compressed
@@ -230,21 +249,34 @@ def selecionar_side_sincronizado(conexao):
         return
 
     started = time.perf_counter()
+    started_tick = _get_tick_count()
     report = None
     with _capture_command_lock:
         acquired = time.perf_counter()
+        acquired_tick = _get_tick_count()
         # Snapshot protegido pelo mesmo lock. O ultimo envio pode ter
         # ocorrido antes da solicitacao: nao atribuir sua duracao ao lock.
         previous = _last_capture_timing
         if apertar_tecla_fisica("DOWN"):
             key_done = time.perf_counter()
+            key_done_tick = _get_tick_count()
             time.sleep(SIDE_PREVIEW_SETTLE_SECONDS)
             settled = time.perf_counter()
+            settled_tick = _get_tick_count()
             conexao.sendall(SIDE_SYNC_ACK)
             ack_sent = time.perf_counter()
+            ack_tick = _get_tick_count()
             _side_timing_count += 1
             report = {
-                "schema": "visionx.xp_side_timing.v1",
+                "schema": "visionx.xp_side_timing.v2",
+                "configured_settle_ms": SIDE_PREVIEW_SETTLE_SECONDS * 1000,
+                "tick_ms": {
+                    "lock_wait": tick_elapsed_ms(started_tick, acquired_tick),
+                    "keydown_keyup": tick_elapsed_ms(acquired_tick, key_done_tick),
+                    "settle": tick_elapsed_ms(key_done_tick, settled_tick),
+                    "ack_send": tick_elapsed_ms(settled_tick, ack_tick),
+                    "command_to_ack": tick_elapsed_ms(started_tick, ack_tick),
+                },
                 "side_number": _side_timing_count,
                 "lock_wait_ms": timing_ms(started, acquired),
                 "keydown_keyup_ms": timing_ms(acquired, key_done),
@@ -485,8 +517,9 @@ def iniciar_agente():
     print("==========================================")
     print(">>> AGENTE VISIONX V5.3 - FULL DUPLEX (KERNEL HOOK + TELEMETRIA DE SETAS)")
     print(">>> Monitorando Tela, Rede e Teclado Fisico (Global)...")
+    print(">>> ZLIB nivel {0} (sem perdas)".format(XP_ZLIB_LEVEL))
     if XP_TIMING_ENABLED:
-        print(">>> Diagnostico SIDE XP_TIMING ativo (sem mudar tempos ou comandos)")
+        print(">>> Diagnostico SIDE XP_TIMING ativo (perf_counter + GetTickCount)")
     print(">>> Comandos: 0, 1, LEFT, DOWN, RIGHT | Retorno: OK, NG, TOP, SIDE, MID")
     print("==========================================")
 

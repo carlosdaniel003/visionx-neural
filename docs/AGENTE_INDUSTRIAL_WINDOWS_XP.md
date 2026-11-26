@@ -1380,3 +1380,42 @@ python -m unittest discover -s tests -p test_xp_side_timing.py
 Validacao real pendente. O diagnostico e opcional, nao grava novos
 arquivos, nao muda modelos nem julgamentos; o custo do log pode
 influenciar proximos comandos e deve ser considerado na comparacao.
+
+
+## 26/11/2026 — Validacao de relogio e benchmark ZLIB offline
+
+Registros fotograficos XP_TIMING apresentaram settle medido por
+perf_counter inferior aos 350 ms configurados. Nao se conclui que o
+sleep real foi curto: relogio de alta resolucao legado ou copia local
+podem divergir. O agente v2 acrescenta GetTickCount (DWORD com rollover)
+para SIDE e compressao; timer grosseiro, zero tick nao significa
+operacao instantanea. Nao altera nenhum sleep.
+
+`xp_benchmark_zlib.py` usa biblioteca padrao Python 3.4. Executar no XP
+com agente parado e processo fisico isolado, usando ultimo
+TEMP/aoi_trigger.bmp (ou caminhos BMP reais explicitamente indicados).
+Nao captura tela, abre socket ou envia teclas. Verifica sleep 50/350/1000
+ms com ambos os relogios; compara niveis 1/3/6, alternando ordem, 12
+repeticoes por imagem, e exige igualdade integral dos bytes BMP apos
+cada descompressao. Registra tamanho, limite receptor 16 MiB, medias,
+mediana e amostras. Decode medido no XP nao representa decode ODIN.
+
+```cmd
+python xp_benchmark_zlib.py > benchmark_zlib.json
+```
+
+Enviar JSON para analise. Nao escolher nivel automaticamente.
+Depois de validar relogio, igualdade, tamanho e ganho, o agente pode
+ser testado manualmente com VISIONX_XP_ZLIB_LEVEL=1 ou 3; ausente ou
+invalido usa 6 (padrao zlib anterior). Configuracao local ao XP;
+protocolo BMP/zlib e protecoes SIDE permanecem. Requer substituir
+manualmente agente e copiar script de benchmark; guardar backup.
+Nao transferir configuracao de rede diferente da maquina operacional.
+Testes locais (sem Win32 GUI):
+
+```powershell
+python -m unittest discover -s tests -p test_xp_benchmark_zlib.py
+python -m unittest discover -s tests -p test_xp_side_timing.py
+```
+
+Validacao real pendente; nao ha ganho medido no XP para niveis 1/3.
