@@ -1,6 +1,7 @@
 # agente_industrial_xp.py (V5.3 - FULL DUPLEX C/ KERNEL HOOK + TELEMETRIA DE SETAS: COMPATIVEL PYTHON 3.4)
 # Teste de envio
 import socket
+import json
 import win32gui
 import win32api
 import win32con
@@ -56,6 +57,16 @@ _shadow_capture_wakeup = threading.Event()
 _capture_command_lock = threading.RLock()
 SIDE_PREVIEW_SETTLE_SECONDS = 0.35
 SIDE_SYNC_ACK = b"ACK_SIDE_KEYUP"
+
+# Diagnostico opt-in local, sem alterar protocolo ou gravar novas imagens.
+XP_TIMING_ENABLED = os.environ.get("VISIONX_XP_TIMING") == "1"
+_last_capture_timing = None
+_side_timing_count = 0
+
+
+def timing_ms(start, end):
+    return round((end - start) * 1000.0, 3)
+
 
 def configurar_captura_sombra(habilitado):
     global _shadow_capture_until
@@ -134,7 +145,9 @@ def check_trigger():
     return achou_azul and achou_vermelho
 
 
-def capturar_recorte():
+def capturar_recorte(timing=None):
+    if timing is not None:
+        started = time.perf_counter()
     hdesktop = win32gui.GetDesktopWindow()
     desktop_dc = win32gui.GetWindowDC(hdesktop)
     img_dc = win32ui.CreateDCFromHandle(desktop_dc)
@@ -152,15 +165,30 @@ def capturar_recorte():
         win32con.SRCCOPY,
     )
 
+    if timing is not None:
+        bitblt_done = time.perf_counter()
+        timing["capture_gdi_ms"] = timing_ms(started, bitblt_done)
     caminho_temp = os.path.join(tempfile.gettempdir(), "aoi_trigger.bmp")
     screenshot.SaveBitmapFile(mem_dc, caminho_temp)
+    if timing is not None:
+        saved = time.perf_counter()
+        timing["bmp_write_ms"] = timing_ms(bitblt_done, saved)
 
     mem_dc.DeleteDC()
     win32gui.DeleteObject(screenshot.GetHandle())
     win32gui.ReleaseDC(hdesktop, desktop_dc)
 
     with open(caminho_temp, "rb") as f:
-        return zlib.compress(f.read())
+        raw = f.read()
+        if timing is not None:
+            read_done = time.perf_counter()
+            timing["cleanup_and_bmp_read_ms"] = timing_ms(saved, read_done)
+        compressed = zlib.compress(raw)
+        if timing is not None:
+            timing["compress_ms"] = timing_ms(read_done, time.perf_counter())
+            timing["bmp_bytes"] = len(raw)
+            timing["compressed_bytes"] = len(compressed)
+        return compressed
 
 
 # =====================================================================
@@ -189,6 +217,52 @@ def apertar_tecla_fisica(tecla_str):
     time.sleep(0.05)
     win32api.keybd_event(codigo, 0, win32con.KEYEVENTF_KEYUP, 0)
     return True
+
+
+def selecionar_side_sincronizado(conexao):
+    """Mesmo lock, tecla, espera e ACK; medicao opcional fora do caminho de rede."""
+    global _side_timing_count
+    if not XP_TIMING_ENABLED:
+        with _capture_command_lock:
+            if apertar_tecla_fisica("DOWN"):
+                time.sleep(SIDE_PREVIEW_SETTLE_SECONDS)
+                conexao.sendall(SIDE_SYNC_ACK)
+        return
+
+    started = time.perf_counter()
+    report = None
+    with _capture_command_lock:
+        acquired = time.perf_counter()
+        # Snapshot protegido pelo mesmo lock. O ultimo envio pode ter
+        # ocorrido antes da solicitacao: nao atribuir sua duracao ao lock.
+        previous = _last_capture_timing
+        if apertar_tecla_fisica("DOWN"):
+            key_done = time.perf_counter()
+            time.sleep(SIDE_PREVIEW_SETTLE_SECONDS)
+            settled = time.perf_counter()
+            conexao.sendall(SIDE_SYNC_ACK)
+            ack_sent = time.perf_counter()
+            _side_timing_count += 1
+            report = {
+                "schema": "visionx.xp_side_timing.v1",
+                "side_number": _side_timing_count,
+                "lock_wait_ms": timing_ms(started, acquired),
+                "keydown_keyup_ms": timing_ms(acquired, key_done),
+                "settle_ms": timing_ms(key_done, settled),
+                "ack_send_ms": timing_ms(settled, ack_sent),
+                "command_to_ack_ms": timing_ms(started, ack_sent),
+                "last_capture": previous["metrics"] if previous else None,
+                "last_capture_end_relative_to_command_ms": (
+                    timing_ms(started, previous["ended_at"]) if previous else None
+                ),
+            }
+    # Nunca escrever diagnostico enquanto a captura esta bloqueada.
+    # O ACK ja foi enviado; falha de stdout nao deve mudar o comando.
+    if report is not None:
+        try:
+            print("XP_TIMING " + json.dumps(report, sort_keys=True))
+        except (IOError, ValueError):
+            pass
 
 
 def servidor_de_comandos():
@@ -220,10 +294,7 @@ def servidor_de_comandos():
             elif comando == "PRESS_DOWN_SYNC":
                 # Nao publicar ACK antes de concluir a captura antiga,
                 # injetar a seta e acomodar a interface AOI.
-                with _capture_command_lock:
-                    if apertar_tecla_fisica("DOWN"):
-                        time.sleep(SIDE_PREVIEW_SETTLE_SECONDS)
-                        conexao.sendall(SIDE_SYNC_ACK)
+                selecionar_side_sincronizado(conexao)
             elif comando == "PRESS_RIGHT":
                 apertar_tecla_fisica("RIGHT")
             else:
@@ -358,24 +429,43 @@ def iniciar_hook_teclado():
 
 def loop_vigia_tela():
     """Movemos o loop visual para uma Thread separada."""
+    global _last_capture_timing
     while True:
         try:
             # Uma captura iniciada antes de DOWN nao pode atravessar
             # o ACK do PRESS_DOWN_SYNC e parecer uma captura SIDE nova.
             with _capture_command_lock:
+                timing = {} if XP_TIMING_ENABLED else None
+                if timing is not None:
+                    capture_started = time.perf_counter()
                 if check_trigger():
+                    if timing is not None:
+                        trigger_done = time.perf_counter()
+                        timing["trigger_ms"] = timing_ms(capture_started, trigger_done)
                     print("!!! GATILHO DETECTADO - ENVIANDO FOTO PARA IA !!!")
                     servidor_ia = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     try:
                         servidor_ia.settimeout(5.0)
                         servidor_ia.connect((IP_IA, PORTA_IA))
-                        dados_zip = capturar_recorte()
+                        if timing is not None:
+                            connected = time.perf_counter()
+                            timing["connect_and_setup_ms"] = timing_ms(trigger_done, connected)
+                        dados_zip = capturar_recorte(timing)
+                        if timing is not None:
+                            prepared = time.perf_counter()
+                            timing["prepare_image_ms"] = timing_ms(connected, prepared)
                         servidor_ia.send(
                             str(len(dados_zip)).ljust(16).encode('utf-8')
                         )
                         servidor_ia.sendall(dados_zip)
+                        if timing is not None:
+                            timing["image_send_ms"] = timing_ms(prepared, time.perf_counter())
                     finally:
                         servidor_ia.close()
+                    if timing is not None:
+                        ended = time.perf_counter()
+                        timing["capture_lock_held_ms"] = timing_ms(capture_started, ended)
+                        _last_capture_timing = {"metrics": timing, "ended_at": ended}
                     captured = True
                 else:
                     captured = False
@@ -395,6 +485,8 @@ def iniciar_agente():
     print("==========================================")
     print(">>> AGENTE VISIONX V5.3 - FULL DUPLEX (KERNEL HOOK + TELEMETRIA DE SETAS)")
     print(">>> Monitorando Tela, Rede e Teclado Fisico (Global)...")
+    if XP_TIMING_ENABLED:
+        print(">>> Diagnostico SIDE XP_TIMING ativo (sem mudar tempos ou comandos)")
     print(">>> Comandos: 0, 1, LEFT, DOWN, RIGHT | Retorno: OK, NG, TOP, SIDE, MID")
     print("==========================================")
 

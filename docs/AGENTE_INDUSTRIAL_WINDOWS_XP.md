@@ -1336,3 +1336,47 @@ A cópia `agente_industrial_xp.py` **não precisa ser alterada** para
 essa mudança: o protocolo PRESS_0/PRESS_1 e a captura já existem.
 O agente XP e a saída física devem ser testados **isoladamente**:
 um segundo comando pode avançar o processo físico novamente.
+
+
+## 26/11/2026 — Diagnostico SIDE para test_rede_neural
+
+A referencia do agente agora oferece instrumentacao local opt-in com
+`VISIONX_XP_TIMING=1`. Python 3.4, mesmas portas e mensagens. O comando
+PRESS_DOWN_SYNC conserva lock durante DOWN, keyup, 350 ms de acomodacao
+e ACK_SIDE_KEYUP. Nenhuma mudanca nas teclas, captura, compressao ou
+pausas. O log XP_TIMING e emitido apos ACK e liberacao do lock.
+
+Campos: lock_wait_ms, keydown_keyup_ms (inclui chamada da funcao),
+settle_ms, ack_send_ms e command_to_ack_ms. last_capture registra
+ultimo envio concluido, com gatilho, conexao, GDI/BitBlt, escrita BMP,
+limpeza/leitura, zlib, envio e duracao sob lock. O campo
+last_capture_end_relative_to_command_ms distingue ultimo envio anterior
+(negativo) de envio concluido apos inicio da solicitacao (positivo).
+Nao atribuir toda a duracao de last_capture ao comando SIDE; o lock pode
+ter sido adquirido sem espera, ou estar ocupado por check_trigger sem
+captura. A duracao command_to_ack comeca depois do recv do comando, nao
+no socket do ODIN; nao sincroniza relogios nem confirma luz fisica.
+
+Ativar no CMD do XP, apos backup e copia manual da referencia:
+
+```cmd
+set VISIONX_XP_TIMING=1
+python agente_industrial_xp.py
+```
+
+Teste supervisionado/isolado: coletar 20 linhas XP_TIMING (ha DOWN
+pos-julgamento e reafirmacao por evento), juntamente com 10 relatorios
+do ODIN. Nao confundir numero SIDE com numero de ciclo ODIN. Nao
+reduzir a acomodacao antes da medicao e validacao visual TOP/SIDE.
+Para desativar, encerrar agente, executar `set VISIONX_XP_TIMING=` e
+reiniciar. A referencia no GitHub nao altera o XP operacional.
+
+Teste sem AOI, no computador moderno, raiz de visionx-neural:
+
+```powershell
+python -m unittest discover -s tests -p test_xp_side_timing.py
+```
+
+Validacao real pendente. O diagnostico e opcional, nao grava novos
+arquivos, nao muda modelos nem julgamentos; o custo do log pode
+influenciar proximos comandos e deve ser considerado na comparacao.

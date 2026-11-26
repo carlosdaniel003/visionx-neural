@@ -1,3 +1,15 @@
+## 26/11/2026 — Diagnostico opcional de latencia SIDE no agente XP
+
+Referencia para ODIN/test_rede_neural: `VISIONX_XP_TIMING=1` habilita
+linhas XP_TIMING com espera pelo lock de captura, tecla DOWN, acomodacao,
+ACK e duracoes do ultimo envio de imagem. Mantem 350 ms no agente,
+protocolo e pausas existentes. Nao altera os modelos ou o ODIN central.
+Instalacao manual no XP obrigatoria; procedimento e limites em
+[docs/AGENTE_INDUSTRIAL_WINDOWS_XP.md](docs/AGENTE_INDUSTRIAL_WINDOWS_XP.md).
+Validacao fisica pendente.
+
+---
+
 ## 11/11/2026 — identidade do frame completo no início da SIDE
 
 O inventário SHA já aquecido da KNN C agora permite consultar em O(1) se
