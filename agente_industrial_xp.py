@@ -77,6 +77,27 @@ def compression_level(value):
 
 
 XP_ZLIB_LEVEL = compression_level(os.environ.get("VISIONX_XP_ZLIB_LEVEL"))
+XP_BMP_MODE = os.environ.get("VISIONX_XP_BMP_MODE", "disk")
+_bmp_strategy = None
+
+
+def configurar_bmp():
+    global _bmp_strategy
+    if XP_BMP_MODE not in ("audit", "ram"):
+        print(">>> BMP DISCO (padrao)")
+        return
+    try:
+        from xp_capture_bmp import BmpCaptureStrategy, GdiBmpReader
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xp_bmp_audit.json")
+        _bmp_strategy = BmpCaptureStrategy(XP_BMP_MODE, CROP_LARGURA, CROP_ALTURA,
+                                           _get_tick_count, GdiBmpReader(), path)
+        # Limpar relatorio antigo para nao confundir sessoes.
+        if os.path.exists(path):
+            os.remove(path)
+        print(">>> BMP {0}: auditoria inicial; enviando DISCO".format(XP_BMP_MODE.upper()))
+    except Exception as exc:
+        _bmp_strategy = None
+        print(">>> BMP DISCO (fallback: {0})".format(exc))
 
 
 def timing_ms(start, end):
@@ -165,49 +186,67 @@ def capturar_recorte(timing=None):
         started = time.perf_counter()
     hdesktop = win32gui.GetDesktopWindow()
     desktop_dc = win32gui.GetWindowDC(hdesktop)
-    img_dc = win32ui.CreateDCFromHandle(desktop_dc)
-    mem_dc = img_dc.CreateCompatibleDC()
+    mem_dc = None
+    screenshot = None
+    raw = None
+    try:
+        img_dc = win32ui.CreateDCFromHandle(desktop_dc)
+        mem_dc = img_dc.CreateCompatibleDC()
+        strategy = _bmp_strategy
+        original = None
+        if strategy is not None and strategy.failure is None:
+            original = strategy.reader.original_bitmap(mem_dc.GetSafeHdc())
+        screenshot = win32ui.CreateBitmap()
+        screenshot.CreateCompatibleBitmap(img_dc, CROP_LARGURA, CROP_ALTURA)
+        mem_dc.SelectObject(screenshot)
+        mem_dc.BitBlt((0, 0), (CROP_LARGURA, CROP_ALTURA), img_dc,
+                      (0, 0), win32con.SRCCOPY)
+        if timing is not None:
+            bitblt_done = time.perf_counter()
+            timing["capture_gdi_ms"] = timing_ms(started, bitblt_done)
+        caminho_temp = os.path.join(tempfile.gettempdir(), "aoi_trigger.bmp")
 
-    screenshot = win32ui.CreateBitmap()
-    screenshot.CreateCompatibleBitmap(img_dc, CROP_LARGURA, CROP_ALTURA)
-    mem_dc.SelectObject(screenshot)
+        def disk():
+            screenshot.SaveBitmapFile(mem_dc, caminho_temp)
+            if timing is not None:
+                timing["bmp_write_ms"] = timing_ms(bitblt_done, time.perf_counter())
+            with open(caminho_temp, "rb") as handle:
+                return handle.read()
 
-    mem_dc.BitBlt(
-        (0, 0),
-        (CROP_LARGURA, CROP_ALTURA),
-        img_dc,
-        (0, 0),
-        win32con.SRCCOPY,
-    )
+        def ram():
+            return strategy.reader.capture(desktop_dc, mem_dc.GetSafeHdc(),
+                                           screenshot.GetHandle(), original,
+                                           CROP_LARGURA, CROP_ALTURA)
+
+        if strategy is None:
+            raw, mode = disk(), "disk"
+        else:
+            raw, mode = strategy.choose(disk, ram)
+    finally:
+        # Libera GDI inclusive se GetDIBits ou SaveBitmapFile falhar.
+        try:
+            if mem_dc is not None:
+                mem_dc.DeleteDC()
+        finally:
+            try:
+                if screenshot is not None and screenshot.GetHandle():
+                    win32gui.DeleteObject(screenshot.GetHandle())
+            finally:
+                win32gui.ReleaseDC(hdesktop, desktop_dc)
 
     if timing is not None:
-        bitblt_done = time.perf_counter()
-        timing["capture_gdi_ms"] = timing_ms(started, bitblt_done)
-    caminho_temp = os.path.join(tempfile.gettempdir(), "aoi_trigger.bmp")
-    screenshot.SaveBitmapFile(mem_dc, caminho_temp)
+        read_done = time.perf_counter()
+        timing["bmp_prepare_and_cleanup_ms"] = timing_ms(bitblt_done, read_done)
+        timing["bmp_mode"] = mode
+        compress_tick_start = _get_tick_count()
+    compressed = zlib.compress(raw, XP_ZLIB_LEVEL)
     if timing is not None:
-        saved = time.perf_counter()
-        timing["bmp_write_ms"] = timing_ms(bitblt_done, saved)
-
-    mem_dc.DeleteDC()
-    win32gui.DeleteObject(screenshot.GetHandle())
-    win32gui.ReleaseDC(hdesktop, desktop_dc)
-
-    with open(caminho_temp, "rb") as f:
-        raw = f.read()
-        if timing is not None:
-            read_done = time.perf_counter()
-            timing["cleanup_and_bmp_read_ms"] = timing_ms(saved, read_done)
-        if timing is not None:
-            compress_tick_start = _get_tick_count()
-        compressed = zlib.compress(raw, XP_ZLIB_LEVEL)
-        if timing is not None:
-            timing["compress_ms"] = timing_ms(read_done, time.perf_counter())
-            timing["compress_tick_ms"] = tick_elapsed_ms(compress_tick_start, _get_tick_count())
-            timing["compression_level"] = XP_ZLIB_LEVEL
-            timing["bmp_bytes"] = len(raw)
-            timing["compressed_bytes"] = len(compressed)
-        return compressed
+        timing["compress_ms"] = timing_ms(read_done, time.perf_counter())
+        timing["compress_tick_ms"] = tick_elapsed_ms(compress_tick_start, _get_tick_count())
+        timing["compression_level"] = XP_ZLIB_LEVEL
+        timing["bmp_bytes"] = len(raw)
+        timing["compressed_bytes"] = len(compressed)
+    return compressed
 
 
 # =====================================================================
@@ -510,6 +549,9 @@ def loop_vigia_tela():
                 "(Porta 5001). {0}".format(e)
             )
 
+        # Fora do lock e depois do envio; nao grava imagem de auditoria.
+        if _bmp_strategy is not None:
+            _bmp_strategy.flush_report()
         time.sleep(0.1)
 
 
@@ -518,6 +560,7 @@ def iniciar_agente():
     print(">>> AGENTE VISIONX V5.3 - FULL DUPLEX (KERNEL HOOK + TELEMETRIA DE SETAS)")
     print(">>> Monitorando Tela, Rede e Teclado Fisico (Global)...")
     print(">>> ZLIB nivel {0} (sem perdas)".format(XP_ZLIB_LEVEL))
+    configurar_bmp()
     if XP_TIMING_ENABLED:
         print(">>> Diagnostico SIDE XP_TIMING ativo (perf_counter + GetTickCount)")
     print(">>> Comandos: 0, 1, LEFT, DOWN, RIGHT | Retorno: OK, NG, TOP, SIDE, MID")

@@ -1457,3 +1457,56 @@ python xp_benchmark_zlib.py --live > benchmark_zlib.json
 Nao executar o comando antigo sem --live/--offline. Manter nivel 6 e
 SIDE atuais. Testes automatizados locais pendentes e validacao real
 pendente. Nenhum ganho de compressao na linha foi comprovado.
+
+
+## 26/11/2026 — Etapa 4.3: BMP RAM (candidato, nao homologado)
+
+Agente e modulo xp_capture_bmp.py devem ficar juntos; Python 3.4,
+Win32 GDI e biblioteca padrao, sem nova dependencia pip. Por padrao
+disk, mesmo BMP em arquivo temporario e ZLIB. O modo audit usa um unico
+BitBlt, grava BMP legado e extrai DIB de 32 bits bottom-up BI_RGB via
+GetDIBits, com HBITMAP deselecionado e selecao restaurada. Compara
+dimensoes, formato, comprimento e todos os bytes BGRX, inclusive byte
+reservado, conservadoramente; ignora somente campos de cabecalho sem
+efeito nos pixels. Nao compara capturas em instantes diferentes.
+Dez amostras separadas por >=5 s, sempre envia legado; falha trava
+fallback para sessao, sem tentar converter formatos desconhecidos.
+Falha na restauracao da selecao descarta frame atual (sem reutilizar
+captura anterior), e futuras capturas usam disco.
+
+A auditoria gera xp_bmp_audit.json na pasta do agente ao terminar ou
+falhar; gravacao fora do lock e apos envio, relatorio anterior removido
+no startup opt-in. GetTickCount tem resolucao limitada, tempos disk
+incluem escrita/leitura, RAM inclui extracao/construcao; nao sao
+medidas do ciclo integral. Validar primeiro modo audit, nao modo ram.
+Como AOI nao pode ser parada, aguardar oportunidade autorizada de
+reiniciar agente e supervisao local. Nao garantir impacto zero:
+auditoria adiciona uma extracao/compare em dez capturas, com
+espacamento, e pode elevar tempo. Se houver interferencia, retornar
+ao modo disk no proximo reinicio autorizado; nao alterar a linha
+fisica nem iniciar segunda instancia do agente.
+
+```cmd
+set VISIONX_XP_BMP_MODE=audit
+python agente_industrial_xp.py
+```
+
+Preservar VISIONX_XP_ZLIB_LEVEL=3 se ativo na maquina, IP e configuracoes
+locais. Enviar xp_bmp_audit.json e historico Copiar ciclo XP. Nao
+precisa enviar XP_TIMING do terminal. Modo ram implementado mas
+nao autorizado nesta etapa: requer opt-in explicito e repete 10
+comparacoes com sucesso a cada startup antes de enviar RAM; sem
+paridade nunca promove. Em falha retorna disco; fallback tambem quando
+modulo ausente. Se RAM ativo, a ultima copia BMP temporaria em disco
+fica antiga; nao usar para medir captura atual. Nenhuma alteracao em
+portas, protocolo ZLIB, tecla, sleeps, lock ou redes neurais.
+
+```powershell
+python -m unittest discover -s tests -p test_xp_capture_bmp.py
+python -m unittest discover -s tests -p test_xp_side_timing.py
+python -m unittest discover -s tests -p test_xp_benchmark_zlib.py
+```
+
+Testes automatizados e validacao Win32 real pendentes. Sem resultado
+fisico nao afirmar ganho nem promover. Atualizacao GitHub nao instala
+agente no XP; backup e copia manual obrigatorios.

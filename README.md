@@ -1,3 +1,15 @@
+## 26/11/2026 — BMP em RAM experimental no agente XP
+
+Modo padrao DISCO. `VISIONX_XP_BMP_MODE=audit` compara dez pares
+do mesmo BitBlt (intervalo minimo 5 s), sempre envia BMP legado e
+gera xp_bmp_audit.json. Modo ram somente opt-in futuro, exige nova
+auditoria integral da sessao; fallback em falha. Preserva ZLIB, 0/1,
+SIDE, protocolo. Copiar agente e modulo xp_capture_bmp.py manualmente,
+somente em reinicio autorizado. Validacao Win32 real pendente.
+[Procedimento](docs/AGENTE_INDUSTRIAL_WINDOWS_XP.md).
+
+---
+
 ## 26/11/2026 — Benchmark ZLIB e relogio legado
 
 Script independente `xp_benchmark_zlib.py` compara niveis 1/3/6 no BMP
