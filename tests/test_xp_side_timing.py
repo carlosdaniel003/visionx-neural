@@ -49,6 +49,7 @@ class SideTimingTests(unittest.TestCase):
                     "XP_TIMING_ENABLED": enabled,
                     "_capture_command_lock": Lock(),
                     "_side_timing_count": 0,
+                    "_side_phase_trial": None,
                     "_last_capture_timing": {"ended_at": 10.2,
                                              "metrics": {"capture_lock_held_ms": 250.}},
                     "SIDE_PREVIEW_SETTLE_SECONDS": .35,
@@ -85,6 +86,7 @@ class SideTimingTests(unittest.TestCase):
         ns = {"time": FakeClock(), "XP_TIMING_ENABLED": True,
               "_get_tick_count": lambda: 10000,
               "_capture_command_lock": threading.RLock(), "_last_capture_timing": None,
+              "_side_phase_trial": None,
               "apertar_tecla_fisica": lambda name: False}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "xp-agent", "exec"), ns)
         ns["selecionar_side_sincronizado"](conn)

@@ -1,3 +1,16 @@
+## 27/11/2026 — Etapa 4.8: sincronizacao experimental apos ACK SIDE
+
+Pausa adicional 50 ms nao aprovada: em 3/10 ciclos houve dois frames
+antecipados e espera apos ACK ~688–720 ms. Manter FAST_LOOP_MS=100.
+Opt-in separado VISIONX_XP_SIDE_PHASE=1: gate local de 375 ms apos
+sendall ACK_SIDE_KEYUP com lease rapido. Espera fora do lock,
+reavaliacao a cada ACK, sem alterar o protocolo nem a janela ODIN.
+Relatorio xp_side_phase.json (20 primeiros envios apos ACK).
+Padrao desligado, teste supervisionado, instalacao manual do agente.
+Nao promete reduzir latencia; objetivo reduzir trafego antecipado.
+
+---
+
 ## 27/11/2026 — Etapa 4.7: teste de pausa adicional XP
 
 `VISIONX_XP_FAST_LOOP_MS=50` e opt-in local: reduz somente a espera

@@ -13,6 +13,7 @@ import time
 import threading
 import ctypes
 from ctypes import wintypes
+from contextlib import contextmanager
 
 # --- CONFIGURACOES DA TELA E GATILHO ---
 PONTO_AZUL = (238, 238)
@@ -147,6 +148,122 @@ class FastLoopTrial:
 
 
 _fast_loop_trial = None
+_side_phase_trial = None
+
+
+class SidePhaseTrial:
+    """Gate local opt-in apos ACK; nunca substitui o gate do receptor."""
+    HOLD_MS = 375
+    MAX_SAMPLE_AGE_MS = 10000
+    SAMPLE_LIMIT = 20
+
+    def __init__(self, report_path):
+        self.report_path = report_path
+        self.ack_tick = None
+        self.requested_wait_ms = 0
+        self.samples = []
+        self.failure = None
+        self.dirty = True
+
+    def arm(self, tick, fast):
+        # Chamado sob o mesmo lock de captura, depois de sendall do ACK.
+        self.ack_tick = tick if fast and self.failure is None else None
+        self.requested_wait_ms = 0
+
+    def remaining_ms(self, tick, fast):
+        if not fast or self.failure is not None:
+            self.ack_tick = None
+            return 0
+        if self.ack_tick is None:
+            return 0
+        elapsed = tick_elapsed_ms(self.ack_tick, tick)
+        if elapsed > self.MAX_SAMPLE_AGE_MS:
+            self.ack_tick = None
+            return 0
+        remaining = max(0, self.HOLD_MS - elapsed)
+        self.requested_wait_ms += remaining
+        return remaining
+
+    def record_sent(self, start_tick, fast):
+        # Somente o primeiro envio bem-sucedido apos o ultimo ACK.
+        if self.ack_tick is None:
+            return
+        elapsed = tick_elapsed_ms(self.ack_tick, start_tick)
+        self.ack_tick = None
+        if not fast or self.failure is not None or elapsed > self.MAX_SAMPLE_AGE_MS:
+            return
+        if elapsed < self.HOLD_MS:
+            self.fail("Captura iniciada antes do limite local.")
+            return
+        if len(self.samples) < self.SAMPLE_LIMIT:
+            self.samples.append({"ack_to_capture_start_tick_ms": elapsed,
+                                 "requested_extra_wait_ms": self.requested_wait_ms})
+            if len(self.samples) == self.SAMPLE_LIMIT:
+                self.dirty = True
+
+    def fail(self, exc):
+        if self.failure is None:
+            self.failure = str(exc)
+            self.dirty = True
+        self.ack_tick = None
+
+    def flush(self):
+        if not self.dirty:
+            return
+        self.dirty = False
+        report = {
+            "schema": "visionx.xp_side_phase.v1",
+            "enabled": self.failure is None,
+            "hold_after_ack_ms": self.HOLD_MS,
+            "fast_loop_ms": 100,
+            "post_send_fast_ms": 180,
+            "side_settle_ms": 350,
+            "sample_count": len(self.samples),
+            "sample_limit": self.SAMPLE_LIMIT,
+            "samples": self.samples,
+            "failure": self.failure,
+            "scope": "GetTickCount local XP; primeiro envio apos ACK em ate 10 s; "
+                     "nao mede recepcao ODIN nem iluminacao fisica.",
+        }
+        try:
+            temp = self.report_path + ".tmp"
+            with open(temp, "w") as handle:
+                json.dump(report, handle, indent=2, sort_keys=True)
+            os.replace(temp, self.report_path)
+        except (OSError, ValueError) as exc:
+            self.fail("Falha no relatorio: {0}".format(exc))
+            self.dirty = False
+            print("XP_SIDE_PHASE: desativado; {0}".format(self.failure))
+
+
+def configurar_fase_side():
+    global _side_phase_trial
+    if os.environ.get("VISIONX_XP_SIDE_PHASE") != "1":
+        return
+    if _fast_loop_trial.configured_ms != FastLoopTrial.DEFAULT_MS:
+        print(">>> XP SIDE PHASE desativado: requer FAST_LOOP_MS=100")
+        return
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xp_side_phase.json")
+    _side_phase_trial = SidePhaseTrial(path)
+    _side_phase_trial.flush()
+    print(">>> XP SIDE PHASE: {0}".format(
+        "375 ms apos ACK (experimental)" if _side_phase_trial.failure is None else "fallback"))
+
+
+@contextmanager
+def capture_slot():
+    """Verificar o ultimo ACK sob lock; qualquer espera fica fora do lock."""
+    while True:
+        with _capture_command_lock:
+            phase = _side_phase_trial
+            remaining = (phase.remaining_ms(_get_tick_count(),
+                         pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS)
+                         if phase is not None else 0)
+            if remaining == 0:
+                yield
+                return
+        # Um DOWN novo pode chegar enquanto dormimos. Reavaliar sob lock.
+        time.sleep(remaining / 1000.0)
 
 
 def configurar_pausa_captura():
@@ -363,6 +480,9 @@ def selecionar_side_sincronizado(conexao):
             if apertar_tecla_fisica("DOWN"):
                 time.sleep(SIDE_PREVIEW_SETTLE_SECONDS)
                 conexao.sendall(SIDE_SYNC_ACK)
+                if _side_phase_trial is not None:
+                    _side_phase_trial.arm(_get_tick_count(),
+                        pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS)
         return
 
     started = time.perf_counter()
@@ -383,6 +503,9 @@ def selecionar_side_sincronizado(conexao):
             conexao.sendall(SIDE_SYNC_ACK)
             ack_sent = time.perf_counter()
             ack_tick = _get_tick_count()
+            if _side_phase_trial is not None:
+                _side_phase_trial.arm(ack_tick,
+                    pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS)
             _side_timing_count += 1
             report = {
                 "schema": "visionx.xp_side_timing.v2",
@@ -586,7 +709,7 @@ def loop_vigia_tela():
         try:
             # Uma captura iniciada antes de DOWN nao pode atravessar
             # o ACK do PRESS_DOWN_SYNC e parecer uma captura SIDE nova.
-            with _capture_command_lock:
+            with capture_slot():
                 timing = {} if XP_TIMING_ENABLED else None
                 if timing is not None:
                     capture_started = time.perf_counter()
@@ -594,6 +717,10 @@ def loop_vigia_tela():
                     if timing is not None:
                         trigger_done = time.perf_counter()
                         timing["trigger_ms"] = timing_ms(capture_started, trigger_done)
+                    phase = _side_phase_trial
+                    phase_start = _get_tick_count() if phase is not None else None
+                    phase_fast = (pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS
+                                  if phase is not None else False)
                     print("!!! GATILHO DETECTADO - ENVIANDO FOTO PARA IA !!!")
                     servidor_ia = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     try:
@@ -619,6 +746,8 @@ def loop_vigia_tela():
                         timing["capture_lock_held_ms"] = timing_ms(capture_started, ended)
                         _last_capture_timing = {"metrics": timing, "ended_at": ended}
                     captured = True
+                    if phase is not None:
+                        phase.record_sent(phase_start, phase_fast)
                 else:
                     captured = False
             # Nao segurar o lock durante a pausa de captura (0,18-3 s).
@@ -633,6 +762,9 @@ def loop_vigia_tela():
             captured = False
             if trial is not None and pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS:
                 trial.fail(e)
+            if _side_phase_trial is not None:
+                with _capture_command_lock:
+                    _side_phase_trial.fail(e)
             print(
                 "-> Erro: PC moderno nao respondeu "
                 "(Porta 5001). {0}".format(e)
@@ -653,6 +785,8 @@ def loop_vigia_tela():
             trial.record(post_send_tick_ms, tick_elapsed_ms(started, _get_tick_count()))
         if trial is not None:
             trial.flush()
+        if _side_phase_trial is not None:
+            _side_phase_trial.flush()
 
 
 def iniciar_agente():
@@ -662,6 +796,7 @@ def iniciar_agente():
     print(">>> ZLIB nivel {0} (sem perdas)".format(XP_ZLIB_LEVEL))
     configurar_bmp()
     configurar_pausa_captura()
+    configurar_fase_side()
     if XP_TIMING_ENABLED:
         print(">>> Diagnostico SIDE XP_TIMING ativo (perf_counter + GetTickCount)")
     print(">>> Comandos: 0, 1, LEFT, DOWN, RIGHT | Retorno: OK, NG, TOP, SIDE, MID")

@@ -1580,3 +1580,57 @@ python -m unittest discover -s tests -p test_xp_fast_loop_trial.py
 python -m unittest discover -s tests -p test_xp_side_timing.py
 python -m unittest discover -s tests -p test_xp_capture_bmp.py
 ```
+
+
+## 27/11/2026 — Etapa 4.8: sincronizacao experimental apos ACK SIDE
+
+Etapa 4.7 nao aprovada: 20/20 amostras confirmaram pausa adicional
+62–63 ms com configuracao 50; 3/10 ciclos ODIN tiveram 2 frames
+antecipados e ACK ate frame valido 688–720 ms. Nove transicoes
+completas por lote, eventos distintos e sem medida CPU. Hipotese:
+cadencia cruza o cutoff do receptor, nao causa comprovada. Retornar
+FAST_LOOP_MS=100, manter 180 ms, ZLIB 3, BMP ram e paralelizacao.
+
+Teste opt-in local VISIONX_XP_SIDE_PHASE=1: apos cada ACK SIDE
+sincronizado com lease rapido, registrar GetTickCount depois de
+sendall dentro do lock. Antes de consultar gatilho/capturar, respeitar
+375 ms desde esse marco. Esperar somente o restante fora do lock;
+rever ACK mais novo e lease sob lock. 25 ms de margem sobre cutoff
+350 ms ODIN para granularidade/rede; nao prova instante do ACK
+no receptor. Nao reduzir acomodacao de 350 ms em nenhum lado,
+primeiro descarte/reafirmacao, exclusao do ultimo frame ou votos.
+Nao alterar 180/100 ms, protocolo, teclas, timeout ou compressao.
+Nao combina com FAST_LOOP_MS=50; padrao desativado.
+Aplica-se a todo PRESS_DOWN_SYNC sob lease rapido, inclusive
+preflight, nao distingue peca nem fase; pode atrasar aquisicao.
+Erro de captura/rede ou relatorio desativa experimento na sessao.
+Lease inativo cancela gate; sem ACK novo nao reter captura indefinidamente.
+
+Copiar somente agente_industrial_xp.py, preservar IP e backup, manter
+modulo BMP. Reiniciar agente somente em oportunidade autorizada;
+nao parar AOI, nao executar segunda instancia. CMD:
+
+```cmd
+set VISIONX_XP_FAST_LOOP_MS=100
+set VISIONX_XP_SIDE_PHASE=1
+python agente_industrial_xp.py
+```
+
+Relatorio xp_side_phase.json no startup e apos 20 primeiros envios
+bem-sucedidos apos ACK (ate 10 s), ou falha. requested_extra_wait_ms
+e soma de esperas solicitadas, nao medida real; ack_to_capture_start
+usa GetTickCount e inicio antes de conectar TCP. Nao e medicao
+ODIN; nenhum ID correlaciona amostra a ciclo. Capturas sem lease
+ou ACK substituido nao entram. O ODIN pode nao receber frame
+antecipado para comparacao: isso nao comprova igualdade nem luz.
+Enviar JSON com sample_count=20 e 10 ciclos consecutivos ODIN.
+Avaliar early_frames, ACK ate imagem valida, transicoes completas e
+comportamento local da AOI; sem promessa de ganho. Se houver regressao,
+voltar VISIONX_XP_SIDE_PHASE=0 no proximo reinicio autorizado.
+Nao tornar permanente antes de validar. Testes locais e operacao pendentes.
+
+```powershell
+python -m unittest discover -s tests -p test_xp_side_phase.py
+python -m unittest discover -s tests -p test_xp_side_timing.py
+python -m unittest discover -s tests -p test_xp_fast_loop_trial.py
+```
