@@ -1,3 +1,16 @@
+## 27/11/2026 — Etapa 4.7: teste de pausa adicional XP
+
+`VISIONX_XP_FAST_LOOP_MS=50` e opt-in local: reduz somente a espera
+adicional apos envio bem-sucedido com lease rapido de 100 para 50 ms.
+Mantem 180 ms pos-envio, polling ocioso, erro, modo normal 3 s,
+lease e SIDE 350 ms. Erro de captura/rede durante lease trava retorno
+a 100 ms na sessao. Relatorio xp_capture_pacing.json com 20 amostras
+GetTickCount, sem XP_TIMING. Padrao 100 ms. Instalar agente manualmente
+apenas em reinicio autorizado; validar carga e ciclos antes de promover.
+[Procedimento](docs/AGENTE_INDUSTRIAL_WINDOWS_XP.md).
+
+---
+
 ## 27/11/2026 — Auditoria BMP RAM: compatibilidade dos handles GDI
 
 Auditoria XP obteve 1 par BGRX identico, mas falhou na selecao seguinte.

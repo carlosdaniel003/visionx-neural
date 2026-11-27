@@ -1534,3 +1534,49 @@ Em reinicio autorizado, copiar novo modulo, modo audit, enviar
 xp_bmp_audit.json v2. Nao ativar ram. Se nao houver janela de
 reinicio, manter versao operacional. Testes simulados podem verificar
 a maquina de estados e handles, nao substituem Win32 real.
+
+
+## 27/11/2026 — Etapa 4.7: pacing adicional apos envio rapido (experimental)
+
+O loop original espera 180 ms apos envio com lease (3 s sem lease),
+mais 100 ms no fim de cada iteracao. Testar isoladamente a segunda
+pausa: 50 ms somente apos envio bem-sucedido e lease ainda ativo.
+Padrao/valor invalido 100 ms; 180 ms incluindo wakeup ON, 3 s,
+polling ocioso, espera de erro, 25 s de lease e SIDE 350 ms intactos.
+Nenhum ajuste em captura, ZLIB, GDI, protocolo, 0/1 ou ACK.
+A soma nominal das pausas passa de 280 a 230 ms, nao e intervalo
+real entre frames: captura, rede, lock e escalonamento somam tempo.
+Aumento de carga possivel; nao afirmar melhora de ciclo ou impacto zero.
+Erro no caminho captura/rede enquanto lease ativo desabilita teste
+na sessao; falha do relatorio tambem desabilita. Lease ausente/expirado
+usa sempre espera adicional de 100 ms.
+
+Copiar somente agente_industrial_xp.py (guardar IP/configuracoes
+locais e backup), manter xp_capture_bmp.py atual. Sem reiniciar AOI
+ou segunda instancia; somente em janela autorizada para reiniciar
+agente com supervisao. Manter ZLIB 3, BMP ram e ODIN com 350 ms.
+No CMD que inicia agente:
+
+```cmd
+set VISIONX_XP_FAST_LOOP_MS=50
+python agente_industrial_xp.py
+```
+
+Nao tornar novo parametro permanente antes da validacao. Relatorio
+xp_capture_pacing.json e gravado no startup, apos 20 amostras ou falha,
+fora do lock. Campos: configuracao, effective_fast_loop_ms (quando
+lease ativo e envio bem-sucedido), post_send_wait_tick_ms e
+loop_wait_tick_ms (GetTickCount, resolucao limitada). Nao mede CPU,
+frequencia real, identidade fisica nem latencia integral.
+Coletar o JSON com sample_count=20 e os dez ultimos ciclos ODIN;
+comparar com etapa 4.6, conferir comportamento local da AOI, CPU/rede
+se disponivel e ausencia de travamentos. Se houver interferencia,
+retornar a 100 ms no proximo reinicio autorizado:
+set VISIONX_XP_FAST_LOOP_MS=100. Sem acesso a instalacao fisica,
+testes e ganho real pendentes. Nao reduzir 180 ms nesta etapa.
+
+```powershell
+python -m unittest discover -s tests -p test_xp_fast_loop_trial.py
+python -m unittest discover -s tests -p test_xp_side_timing.py
+python -m unittest discover -s tests -p test_xp_capture_bmp.py
+```

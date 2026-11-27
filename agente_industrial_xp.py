@@ -81,6 +81,84 @@ XP_BMP_MODE = os.environ.get("VISIONX_XP_BMP_MODE", "disk")
 _bmp_strategy = None
 
 
+class FastLoopTrial:
+    """Experimento limitado a uma pausa apos envio bem-sucedido com lease."""
+    SAMPLE_LIMIT = 20
+    DEFAULT_MS = 100
+    TRIAL_MS = 50
+
+    def __init__(self, value, report_path):
+        self.configured_ms = self.TRIAL_MS if value == "50" else self.DEFAULT_MS
+        self.report_path = report_path
+        self.failure = None
+        self.samples = []
+        self.dirty = self.configured_ms == self.TRIAL_MS
+
+    def delay_ms(self, captured, fast_lease):
+        if (self.configured_ms == self.TRIAL_MS and self.failure is None
+                and captured and fast_lease):
+            return self.TRIAL_MS
+        return self.DEFAULT_MS
+
+    def should_sample(self, delay_ms):
+        return delay_ms == self.TRIAL_MS and len(self.samples) < self.SAMPLE_LIMIT
+
+    def record(self, post_send_tick_ms, loop_tick_ms):
+        if len(self.samples) < self.SAMPLE_LIMIT:
+            self.samples.append({"post_send_wait_tick_ms": post_send_tick_ms,
+                                 "loop_wait_tick_ms": loop_tick_ms})
+            if len(self.samples) == self.SAMPLE_LIMIT:
+                self.dirty = True
+
+    def fail(self, exc):
+        if self.configured_ms == self.TRIAL_MS and self.failure is None:
+            self.failure = str(exc)
+            self.dirty = True
+
+    def flush(self):
+        """Somente startup, 20 amostras ou falha; sempre fora do lock."""
+        if not self.dirty:
+            return
+        self.dirty = False
+        report = {
+            "schema": "visionx.xp_capture_pacing.v1",
+            "configured_fast_loop_ms": self.configured_ms,
+            "effective_fast_loop_ms": self.delay_ms(True, True),
+            "idle_and_error_loop_ms": self.DEFAULT_MS,
+            "post_send_fast_ms": 180,
+            "post_send_normal_ms": 3000,
+            "side_settle_ms": 350,
+            "sample_limit": self.SAMPLE_LIMIT,
+            "sample_count": len(self.samples),
+            "samples": self.samples,
+            "failure": self.failure,
+            "scope": "GetTickCount; pausas apos envio, nao ciclo fisico ou uso de CPU.",
+        }
+        try:
+            temp = self.report_path + ".tmp"
+            with open(temp, "w") as handle:
+                json.dump(report, handle, indent=2, sort_keys=True)
+            os.replace(temp, self.report_path)
+        except (OSError, ValueError) as exc:
+            self.fail("Falha ao gravar relatorio: {0}".format(exc))
+            # Nao repetir I/O a cada frame se o relatorio nao puder ser salvo.
+            self.dirty = False
+            print("XP_PACING: teste desativado; {0}".format(self.failure))
+
+
+_fast_loop_trial = None
+
+
+def configurar_pausa_captura():
+    global _fast_loop_trial
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xp_capture_pacing.json")
+    _fast_loop_trial = FastLoopTrial(os.environ.get("VISIONX_XP_FAST_LOOP_MS"), path)
+    if _fast_loop_trial.configured_ms == FastLoopTrial.TRIAL_MS:
+        _fast_loop_trial.flush()
+    print(">>> Pausa adicional apos envio rapido: {0} ms".format(
+        _fast_loop_trial.delay_ms(True, True)))
+
+
 def configurar_bmp():
     global _bmp_strategy
     if XP_BMP_MODE not in ("audit", "ram"):
@@ -502,6 +580,9 @@ def loop_vigia_tela():
     """Movemos o loop visual para uma Thread separada."""
     global _last_capture_timing
     while True:
+        captured = False
+        post_send_tick_ms = None
+        trial = _fast_loop_trial
         try:
             # Uma captura iniciada antes de DOWN nao pode atravessar
             # o ACK do PRESS_DOWN_SYNC e parecer uma captura SIDE nova.
@@ -542,8 +623,16 @@ def loop_vigia_tela():
                     captured = False
             # Nao segurar o lock durante a pausa de captura (0,18-3 s).
             if captured:
+                sample_wait = (trial is not None and trial.should_sample(
+                    trial.delay_ms(True, pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS)))
+                wait_start = _get_tick_count() if sample_wait else None
                 aguardar_proximo_envio()
+                if wait_start is not None:
+                    post_send_tick_ms = tick_elapsed_ms(wait_start, _get_tick_count())
         except Exception as e:
+            captured = False
+            if trial is not None and pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS:
+                trial.fail(e)
             print(
                 "-> Erro: PC moderno nao respondeu "
                 "(Porta 5001). {0}".format(e)
@@ -552,7 +641,18 @@ def loop_vigia_tela():
         # Fora do lock e depois do envio; nao grava imagem de auditoria.
         if _bmp_strategy is not None:
             _bmp_strategy.flush_report()
-        time.sleep(0.1)
+        # Nao acelerar polling ocioso, erro ou modo sem lease. A pausa
+        # principal de 180 ms (inclusive wakeup ON) permanece intacta.
+        delay_ms = (trial.delay_ms(captured, pausa_pos_envio() == SHADOW_CAPTURE_PAUSE_SECONDS)
+                    if trial is not None else 100)
+        sample = (trial is not None and post_send_tick_ms is not None
+                  and trial.should_sample(delay_ms))
+        started = _get_tick_count() if sample else None
+        time.sleep(delay_ms / 1000.0)
+        if sample:
+            trial.record(post_send_tick_ms, tick_elapsed_ms(started, _get_tick_count()))
+        if trial is not None:
+            trial.flush()
 
 
 def iniciar_agente():
@@ -561,6 +661,7 @@ def iniciar_agente():
     print(">>> Monitorando Tela, Rede e Teclado Fisico (Global)...")
     print(">>> ZLIB nivel {0} (sem perdas)".format(XP_ZLIB_LEVEL))
     configurar_bmp()
+    configurar_pausa_captura()
     if XP_TIMING_ENABLED:
         print(">>> Diagnostico SIDE XP_TIMING ativo (perf_counter + GetTickCount)")
     print(">>> Comandos: 0, 1, LEFT, DOWN, RIGHT | Retorno: OK, NG, TOP, SIDE, MID")
