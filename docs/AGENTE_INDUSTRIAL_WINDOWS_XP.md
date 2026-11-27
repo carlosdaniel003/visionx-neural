@@ -1510,3 +1510,27 @@ python -m unittest discover -s tests -p test_xp_benchmark_zlib.py
 Testes automatizados e validacao Win32 real pendentes. Sem resultado
 fisico nao afirmar ganho nem promover. Atualizacao GitHub nao instala
 agente no XP; backup e copia manual obrigatorios.
+
+
+## 27/11/2026 — Correcao candidata da selecao GDI na auditoria RAM
+
+O xp_bmp_audit.json v1 retornou 1/10 pares identicos (3914454 bytes,
+32 ms disco, 0 ms tick RAM) e failure "Bitmap GDI nao selecionado
+como esperado.". Nao identifica qual condicao inicial falhou. Duas
+hipoteses tratadas, nao comprovadas no XP: representacao assinada
+PyWin32 versus unsigned ctypes e SaveBitmapFile deixando original
+selecionado. Normalizar por largura real do ponteiro, rejeitar NULL,
+HGDI_ERROR e selecao inesperada; aceitar somente bitmap capturado
+ou original conhecido. GetDIBits sempre com captura deselecionada
+e restaurar estado de entrada, abortando frame se restauracao falhar.
+Nenhuma relaxacao na igualdade BGRX, dimensoes, formato ou 10 pares.
+Relatorio v2 acrescenta last_gdi e gdi por amostra (handles, etapa,
+estado apos selecao/restauracao, linhas retornadas). Nao prova
+causa original ou iluminacao fisica. Sem novos arquivos de imagem.
+
+Somente xp_capture_bmp.py alterado em runtime. Manter o agente do
+commit cf970484c1f318fc2f440db75177ee9c8fbdd97e e ZLIB 3.
+Em reinicio autorizado, copiar novo modulo, modo audit, enviar
+xp_bmp_audit.json v2. Nao ativar ram. Se nao houver janela de
+reinicio, manter versao operacional. Testes simulados podem verificar
+a maquina de estados e handles, nao substituem Win32 real.

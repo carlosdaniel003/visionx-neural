@@ -78,3 +78,68 @@ class BmpTests(unittest.TestCase):
             with self.assertRaises(UnsafeBitmapState):
                 s.choose(lambda: legacy, broken)
             self.assertEqual(s.choose(lambda: legacy, broken), (legacy, "disk_fallback"))
+
+
+
+class GdiSelectionTests(unittest.TestCase):
+    def reader(self, selected, fail_restore=False, rows=2):
+        import ctypes
+        from xp_capture_bmp import GdiBmpReader
+        reader = GdiBmpReader.__new__(GdiBmpReader)
+        reader.handle_mask = 0xffffffff
+        reader.last_diagnostic = None
+        state = {"selected": selected, "calls": []}
+        def current(dc, kind):
+            return state["selected"]
+        def select(dc, handle):
+            previous = state["selected"]
+            state["calls"].append(handle)
+            if fail_restore and handle == 0x80000010:
+                return 0
+            state["selected"] = handle
+            return previous
+        def read(dc, bitmap, start, height, pixels, info, usage):
+            self.assertEqual(bitmap, 0x80000010)
+            self.assertEqual(state["selected"], 0x20)
+            ctypes.memmove(pixels, bytes(range(24)), 24)
+            return rows
+        reader.current, reader.select, reader.read = current, select, read
+        return reader, state
+
+    def test_signed_pywin32_handle_matches_unsigned_ctypes_handle(self):
+        from xp_capture_bmp import normalize_handle, valid_handle
+        self.assertEqual(normalize_handle(-2147483632, 0xffffffff), 0x80000010)
+        self.assertFalse(valid_handle(-1, 0xffffffff))
+        self.assertFalse(valid_handle(None, 0xffffffff))
+        reader, state = self.reader(0x80000010)
+        raw = reader.capture(1, 2, -2147483632, 0x20, 3, 2)
+        self.assertEqual(bytes(bitmap_payload(raw, 3, 2)), bytes(range(24)))
+        self.assertEqual(state["calls"], [0x20, 0x80000010])
+        self.assertEqual(state["selected"], 0x80000010)
+
+    def test_save_bitmap_already_deselected(self):
+        reader, state = self.reader(0x20)
+        raw = reader.capture(1, 2, -2147483632, 0x20, 3, 2)
+        self.assertEqual(bytes(bitmap_payload(raw, 3, 2)), bytes(range(24)))
+        self.assertEqual(state["calls"], [])
+        self.assertTrue(reader.last_diagnostic["already_deselected"])
+
+    def test_unknown_selection_fails_closed(self):
+        reader, state = self.reader(0x99)
+        with self.assertRaises(ValueError):
+            reader.capture(1, 2, -2147483632, 0x20, 3, 2)
+        self.assertEqual(state["calls"], [])
+        self.assertEqual(reader.last_diagnostic["selected"], "0x99")
+
+    def test_partial_read_restores_selection(self):
+        reader, state = self.reader(0x80000010, rows=1)
+        with self.assertRaises(ValueError):
+            reader.capture(1, 2, -2147483632, 0x20, 3, 2)
+        self.assertEqual(state["selected"], 0x80000010)
+        self.assertEqual(reader.last_diagnostic["rows"], 1)
+
+    def test_restore_failure_is_unsafe(self):
+        reader, state = self.reader(0x80000010, fail_restore=True)
+        with self.assertRaises(UnsafeBitmapState):
+            reader.capture(1, 2, -2147483632, 0x20, 3, 2)
+        self.assertEqual(reader.last_diagnostic["stage"], "restore")

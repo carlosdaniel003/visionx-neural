@@ -1,3 +1,14 @@
+## 27/11/2026 — Auditoria BMP RAM: compatibilidade dos handles GDI
+
+Auditoria XP obteve 1 par BGRX identico, mas falhou na selecao seguinte.
+Normalizacao de handles assinados/sem sinal pela largura do ponteiro,
+tratamento do bitmap ja deselecionado e diagnostico v2 por amostra.
+Nenhuma promocao a RAM: modo audit continua enviando disco, exige 10
+pares. Trocar somente xp_capture_bmp.py no XP em reinicio autorizado.
+Validacao Win32 real pendente.
+
+---
+
 ## 26/11/2026 — BMP em RAM experimental no agente XP
 
 Modo padrao DISCO. `VISIONX_XP_BMP_MODE=audit` compara dez pares

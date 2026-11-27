@@ -10,6 +10,21 @@ HEADER = struct.Struct("<IiiHHIIiiII")
 FILE_HEADER = struct.Struct("<2sIHHI")
 AUDIT_COUNT = 10
 AUDIT_GAP_MS = 5000
+POINTER_MASK = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+OBJ_BITMAP = 7
+
+
+def normalize_handle(handle, mask=POINTER_MASK):
+    """PyWin32 pode expor LONG assinado e ctypes, ponteiro sem sinal."""
+    if isinstance(handle, ctypes.c_void_p):
+        handle = handle.value
+    if handle is None:
+        return 0
+    return int(handle) & mask
+
+
+def valid_handle(handle, mask=POINTER_MASK):
+    return normalize_handle(handle, mask) not in (0, mask)
 
 
 def elapsed_ms(start, end):
@@ -58,39 +73,81 @@ class GdiBmpReader:
                               wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p,
                               wintypes.UINT]
         self.read.restype = ctypes.c_int
-        self.invalid_handle = ctypes.c_void_p(-1).value
+        self.handle_mask = POINTER_MASK
+        self.last_diagnostic = None
 
-    def valid_handle(self, handle):
-        return handle not in (None, 0, self.invalid_handle)
+    def handle(self, value):
+        return normalize_handle(value, self.handle_mask)
+
+    def valid_handle(self, value):
+        return valid_handle(value, self.handle_mask)
 
     def original_bitmap(self, dc):
-        return self.current(dc, 7)  # OBJ_BITMAP
+        return self.handle(self.current(self.handle(dc), OBJ_BITMAP))
 
     def capture(self, desktop_dc, memory_dc, bitmap, original, width, height):
-        if not self.valid_handle(original) or self.current(memory_dc, 7) != bitmap:
-            raise ValueError("Bitmap GDI nao selecionado como esperado.")
-        # GetDIBits exige HBITMAP fora de qualquer DC.
-        displaced = self.select(memory_dc, original)
-        if not self.valid_handle(displaced):
-            # Se a selecao falhou, o bitmap original da captura deve continuar ativo.
-            if self.current(memory_dc, 7) != bitmap:
-                raise UnsafeBitmapState("Selecao GDI desconhecida.")
-            raise ValueError("Nao foi possivel deselecionar bitmap.")
+        desktop_dc = self.handle(desktop_dc)
+        memory_dc = self.handle(memory_dc)
+        bitmap = self.handle(bitmap)
+        original = self.handle(original)
+        selected = self.handle(self.current(memory_dc, OBJ_BITMAP))
+        self.last_diagnostic = {
+            "stage": "initial_selection",
+            "pointer_bits": self.handle_mask.bit_length(),
+            "bitmap": hex(bitmap), "original": hex(original),
+            "selected": hex(selected),
+        }
+        if not all(self.valid_handle(value) for value in
+                   (desktop_dc, memory_dc, bitmap, original, selected)):
+            raise ValueError("Handle GDI invalido na selecao inicial.")
+        if original == bitmap:
+            raise ValueError("Bitmap original e captura possuem mesmo handle.")
+        if selected not in (bitmap, original):
+            raise ValueError("Selecao GDI inicial diferente do bitmap e do original.")
+        # SaveBitmapFile pode deixar o original selecionado. Nesse caso nao
+        # deselecionar novamente. GetDIBits exige a captura fora do DC.
+        moved = selected == bitmap
+        self.last_diagnostic["already_deselected"] = not moved
+        if moved:
+            self.last_diagnostic["stage"] = "deselect"
+            displaced = self.handle(self.select(memory_dc, original))
+            current = self.handle(self.current(memory_dc, OBJ_BITMAP))
+            self.last_diagnostic["displaced"] = hex(displaced)
+            self.last_diagnostic["after_deselect"] = hex(current)
+            if current != original or displaced != bitmap:
+                # Se alterou o DC, restaurar antes de permitir fallback.
+                if current != bitmap:
+                    self.restore(memory_dc, bitmap)
+                raise ValueError("Deselecao GDI nao confirmada.")
         try:
-            if displaced != bitmap:
-                raise ValueError("Selecao GDI inesperada.")
+            self.last_diagnostic["stage"] = "get_dibits"
             size = width * height * 4
             info = ctypes.create_string_buffer(
                 HEADER.pack(40, width, height, 1, 32, 0, size, 0, 0, 0, 0), 40)
             pixels = ctypes.create_string_buffer(size)
             rows = self.read(desktop_dc, bitmap, 0, height, pixels, info, 0)
+            self.last_diagnostic["rows"] = rows
             if rows != height or HEADER.unpack(info.raw)[:6] != (40, width, height, 1, 32, 0):
                 raise ValueError("GetDIBits retornou formato/linhas inesperados.")
-            return make_bmp(width, height, pixels.raw)
+            raw = make_bmp(width, height, pixels.raw)
         finally:
-            restored = self.select(memory_dc, bitmap)
-            if not self.valid_handle(restored) or self.current(memory_dc, 7) != bitmap:
-                raise UnsafeBitmapState("Nao foi possivel restaurar selecao GDI.")
+            # Restaurar estado exato de entrada, inclusive se GetDIBits falhar.
+            if moved:
+                self.restore(memory_dc, bitmap)
+            elif self.handle(self.current(memory_dc, OBJ_BITMAP)) != original:
+                self.restore(memory_dc, original)
+        self.last_diagnostic["stage"] = "complete"
+        return raw
+
+    def restore(self, memory_dc, expected):
+        self.last_diagnostic["stage_before_restore"] = self.last_diagnostic["stage"]
+        self.last_diagnostic["stage"] = "restore"
+        restored = self.handle(self.select(memory_dc, expected))
+        current = self.handle(self.current(memory_dc, OBJ_BITMAP))
+        self.last_diagnostic["restore_displaced"] = hex(restored)
+        self.last_diagnostic["after_restore"] = hex(current)
+        if not self.valid_handle(restored) or current != expected:
+            raise UnsafeBitmapState("Nao foi possivel restaurar selecao GDI.")
 
 
 class BmpCaptureStrategy:
@@ -154,7 +211,8 @@ class BmpCaptureStrategy:
             self.samples.append({"exact_pixels": exact,
                                  "disk_tick_ms": elapsed_ms(start, disk_done),
                                  "ram_tick_ms": elapsed_ms(disk_done, ram_done),
-                                 "disk_bytes": len(legacy), "ram_bytes": len(candidate)})
+                                 "disk_bytes": len(legacy), "ram_bytes": len(candidate),
+                                 "gdi": getattr(self.reader, "last_diagnostic", None)})
             if not exact:
                 self.fail("Pixels BGRX divergentes.")
             elif self.verified:
@@ -167,7 +225,8 @@ class BmpCaptureStrategy:
         return legacy, "disk_audit"
 
     def report(self):
-        return {"schema": "visionx.xp_bmp_audit.v1", "mode": self.mode,
+        return {"schema": "visionx.xp_bmp_audit.v2", "mode": self.mode,
+                "last_gdi": getattr(self.reader, "last_diagnostic", None),
                 "width": self.width, "height": self.height,
                 "verified": self.verified, "required_pairs": AUDIT_COUNT,
                 "sample_gap_ms": AUDIT_GAP_MS, "samples": self.samples,
